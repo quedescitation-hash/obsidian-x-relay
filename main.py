@@ -2,8 +2,7 @@ import asyncio
 import json
 import time
 from typing import Optional
-
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import websockets
@@ -20,43 +19,15 @@ app.add_middleware(
 
 PO_WS_URL = "wss://api-eu.po.market/socket.io/?EIO=4&transport=websocket"
 
-
 class RelayState:
     token: Optional[str] = None
     connected: bool = False
     demo_balance: float = 0.0
     real_balance: float = 0.0
-    candles: dict = {}
-    last_trade_result: dict = {}
-
 
 state = RelayState()
 
-
-class ConnectPayload(BaseModel):
-    ci_session: str
-
-
-class SignalPayload(BaseModel):
-    asset: str
-    duration: int
-    strategy: str
-
-
-class TradePayload(BaseModel):
-    asset: str
-    direction: str  # "CALL" ou "PUT" (ou "BUY"/"SELL")
-    amount: float
-    duration: int   # en secondes
-    account_type: str  # "demo" ou "real"
-
-
-def normalize_asset(asset: str) -> str:
-    return asset.replace("/", "").replace(" OTC", "_otc").replace(" ", "")
-
-
 def format_ssid_message(raw_token: str, is_demo: int = 1) -> str:
-    """Formate le jeton ci_session ou la chaîne SSID complète pour Pocket Option."""
     raw = raw_token.strip()
     if raw.startswith('42["auth"'):
         return raw
@@ -64,165 +35,144 @@ def format_ssid_message(raw_token: str, is_demo: int = 1) -> str:
         "session": raw,
         "isDemo": is_demo,
         "uid": 0,
-        "platform": 2,
+        "platform": 2
     }
     return f'42["auth",{json.dumps(payload)}]'
 
-
-def parse_socketio_event(msg: str):
-    """Extrait (event_name, payload) si le message est un événement Socket.IO '42[...]'."""
-    if not msg.startswith("42"):
-        return None, None
-    try:
-        parsed = json.loads(msg[2:])
-        if isinstance(parsed, list) and len(parsed) >= 2:
-            return parsed[0], parsed[1]
-    except (ValueError, TypeError):
-        pass
-    return None, None
-
-
-async def send_po_command(message: str = "", wait_response: bool = True, is_demo: int = 1):
-    """Ouvre une transaction WebSocket avec Pocket Option."""
+async def send_po_command(message: str, wait_response: bool = True):
     if not state.token:
-        raise HTTPException(status_code=401, detail="Aucun jeton ci_session/SSID configuré")
-
-    connect_kwargs = {}
-    headers = {"Origin": "https://pocketoption.com"}
-    # Compatibilité websockets >= 13 (additional_headers) et versions antérieures (extra_headers)
-    if "additional_headers" in websockets.connect.__code__.co_varnames:
-        connect_kwargs["additional_headers"] = headers
-    else:
-        connect_kwargs["extra_headers"] = headers
-
+        raise HTTPException(status_code=401, detail="Jeton manquant")
     try:
-        async with websockets.connect(PO_WS_URL, **connect_kwargs) as ws:
-            # Handshake Socket.IO
-            await asyncio.wait_for(ws.recv(), timeout=5.0)
+        async with websockets.connect(
+            PO_WS_URL,
+            extra_headers={"Origin": "https://pocketoption.com"}
+        ) as ws:
+            await ws.recv()
             await ws.send("40")
-            await asyncio.wait_for(ws.recv(), timeout=5.0)
+            await ws.recv()
 
-            # Authentification
-            auth_msg = format_ssid_message(state.token, is_demo=is_demo)
+            auth_msg = format_ssid_message(state.token)
             await ws.send(auth_msg)
 
-            # Lecture des réponses initiales (soldes, confirmation)
             responses = []
             for _ in range(4):
                 try:
                     msg = await asyncio.wait_for(ws.recv(), timeout=2.0)
                     responses.append(msg)
-                    event, data = parse_socketio_event(msg)
-                    if event == "balance" and isinstance(data, dict):
-                        bal = float(data.get("balance", 0.0))
-                        if int(data.get("isDemo", 1)) == 1:
-                            state.demo_balance = bal
+                    if '"balance"' in msg:
+                        data = json.loads(msg[2:])[1]
+                        if data.get("isDemo") == 1:
+                            state.demo_balance = float(data.get("balance", 0))
                         else:
-                            state.real_balance = bal
+                            state.real_balance = float(data.get("balance", 0))
                 except asyncio.TimeoutError:
                     break
 
             if message:
                 await ws.send(message)
                 if wait_response:
-                    try:
-                        reply = await asyncio.wait_for(ws.recv(), timeout=3.0)
-                        responses.append(reply)
-                    except asyncio.TimeoutError:
-                        pass
+                    reply = await asyncio.wait_for(ws.recv(), timeout=3.0)
+                    responses.append(reply)
 
             state.connected = True
             return responses
-    except HTTPException:
-        raise
     except Exception as e:
         state.connected = False
-        raise HTTPException(status_code=502, detail="Erreur WebSocket Pocket Option") from e
-
+        raise HTTPException(status_code=502, detail=f"Erreur Pocket Option : {str(e)}")
 
 @app.get("/")
+@app.get("/health")
+@app.get("/status")
+@app.get("/api/status")
 def health_check():
-    return {"service": "OBSIDIAN X Relay", "status": "online", "connected": state.connected}
-
-
-@app.post("/connect")
-async def connect(payload: ConnectPayload):
-    state.token = payload.ci_session.strip()
-    await send_po_command("", wait_response=False, is_demo=1)
     return {
+        "service": "OBSIDIAN X Relay",
+        "status": "online",
         "connected": state.connected,
         "demo_balance": state.demo_balance,
-        "real_balance": state.real_balance,
+        "real_balance": state.real_balance
     }
 
+@app.post("/connect")
+@app.post("/api/connect")
+async def connect(request: Request):
+    body = await request.json()
+    token = body.get("ci_session") or body.get("token") or body.get("ssid") or ""
+    if not token.strip():
+        raise HTTPException(status_code=400, detail="Jeton ci_session ou SSID vide")
+    state.token = token.strip()
+    await send_po_command("", wait_response=False)
+    return {
+        "status": "connected",
+        "connected": state.connected,
+        "demo_balance": state.demo_balance,
+        "real_balance": state.real_balance
+    }
 
 @app.get("/balances")
+@app.get("/api/balances")
 async def get_balances():
     if not state.token:
         return {"connected": False, "demo_balance": 0, "real_balance": 0}
-    await send_po_command("", wait_response=False, is_demo=1)
+    await send_po_command("", wait_response=False)
     return {
         "connected": state.connected,
         "demo_balance": state.demo_balance,
-        "real_balance": state.real_balance,
-    }
-
-
-@app.post("/signal")
-async def get_signal(payload: SignalPayload):
-    if not state.token:
-        raise HTTPException(status_code=401, detail="Session non connectée")
-
-    po_asset = normalize_asset(payload.asset)
-    sub_cmd = f'42["changeSymbol",{json.dumps({"asset": po_asset, "period": payload.duration * 60})}]'
-    await send_po_command(sub_cmd)
-
+        "real_balance": state.real_balance
+    }@app.post("/signal")
+@app.post("/api/signal")
+async def get_signal(request: Request):
+    body = await request.json()
+    asset = body.get("asset", "EUR/USD OTC")
+    duration = int(body.get("duration", 1))
+    strategy = body.get("strategy", "NEXUS TREND")
+    po_asset = asset.replace("/", "").replace(" OTC", "_otc").replace(" ", "")
+    if state.token:
+        sub_cmd = f'42["changeSymbol",{{"asset":"{po_asset}","period":{duration * 60}}}]'
+        await send_po_command(sub_cmd)
     return {
-        "asset": payload.asset,
+        "asset": asset,
         "po_asset": po_asset,
-        "duration": payload.duration,
-        "strategy": payload.strategy,
+        "duration": duration,
+        "strategy": strategy,
         "timestamp": time.strftime("%H:%M:%S"),
         "signal": None,
-        "reason": "Flux connecté — en attente d'accumulation de 30 bougies fermées",
+        "reason": "Flux connecté — en attente de 30 bougies fermées"
     }
 
-
 @app.post("/trade")
-async def place_trade(payload: TradePayload):
+@app.post("/api/trade")
+async def place_trade(request: Request):
+    body = await request.json()
     if not state.token:
         raise HTTPException(status_code=401, detail="Session non connectée")
+    asset = body.get("asset", "EUR/USD OTC")
+    direction = body.get("direction", "CALL")
+    amount = float(body.get("amount", 500))
+    duration = int(body.get("duration", 60))
+    account_type = body.get("account_type", "demo")
 
-    direction_upper = payload.direction.upper()
-    if direction_upper not in ("BUY", "CALL", "SELL", "PUT"):
-        raise HTTPException(status_code=400, detail="Direction invalide (CALL/PUT ou BUY/SELL)")
-
-    account_lower = payload.account_type.lower()
-    if account_lower not in ("demo", "real"):
-        raise HTTPException(status_code=400, detail="Type de compte invalide (demo ou real)")
-
-    po_asset = normalize_asset(payload.asset)
-    action = "call" if direction_upper in ("BUY", "CALL") else "put"
-    is_demo = 1 if account_lower == "demo" else 0
+    po_asset = asset.replace("/", "").replace(" OTC", "_otc").replace(" ", "")
+    action = "call" if direction.upper() in ["BUY", "CALL"] else "put"
+    is_demo = 1 if account_type.lower() == "demo" else 0
     request_id = int(time.time() * 1000)
 
     order_payload = {
         "asset": po_asset,
-        "amount": payload.amount,
+        "amount": amount,
         "action": action,
         "isDemo": is_demo,
         "requestId": request_id,
         "optionType": 100,
-        "time": payload.duration,
+        "time": duration
     }
     cmd = f'42["openOrder",{json.dumps(order_payload)}]'
-    await send_po_command(cmd, is_demo=is_demo)
-
+    await send_po_command(cmd)
     return {
         "status": "sent",
         "request_id": request_id,
         "asset": po_asset,
         "direction": action.upper(),
-        "amount": payload.amount,
-        "account_type": account_lower,
+        "amount": amount,
+        "account_type": account_type
     }
