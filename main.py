@@ -26,6 +26,12 @@ class RelayState:
 
 state = RelayState()
 
+def decode_ws_msg(raw_msg) -> str:
+    """Convertit en toute sécurité les trames bytes ou str reçues de Pocket Option."""
+    if isinstance(raw_msg, bytes):
+        return raw_msg.decode("utf-8", errors="ignore")
+    return str(raw_msg)
+
 def format_ssid_message(raw_token: str, is_demo: int = 1) -> str:
     raw = raw_token.strip()
     if raw.startswith('42["auth"'):
@@ -46,32 +52,46 @@ async def send_po_command(message: str, wait_response: bool = True):
             PO_WS_URL,
             additional_headers={"Origin": "https://pocketoption.com"}
         ) as ws:
+            # Handshake Socket.IO
             await ws.recv()
             await ws.send("40")
             await ws.recv()
 
+            # Authentification avec le jeton
             auth_msg = format_ssid_message(state.token)
             await ws.send(auth_msg)
 
             responses = []
-            for _ in range(5):
+            for _ in range(8):
                 try:
-                    msg = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                    raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                    msg = decode_ws_msg(raw)
                     responses.append(msg)
+
+                    # Répondre au ping Socket.IO si nécessaire
+                    if msg == "2":
+                        await ws.send("3")
+
+                    # Extraction des soldes (Pocket Option envoie souvent le solde en trame binaire JSON)
                     if '"balance"' in msg:
-                        data = json.loads(msg[2:])[1]
-                        if data.get("isDemo") == 1:
-                            state.demo_balance = float(data.get("balance", 0))
-                        else:
-                            state.real_balance = float(data.get("balance", 0))
+                        json_part = msg[msg.find("{"):] if "{" in msg else msg
+                        try:
+                            data = json.loads(json_part)
+                            if isinstance(data, dict) and "balance" in data:
+                                if data.get("isDemo") == 1:
+                                    state.demo_balance = float(data["balance"])
+                                else:
+                                    state.real_balance = float(data["balance"])
+                        except Exception:
+                            pass
                 except asyncio.TimeoutError:
                     break
 
             if message:
                 await ws.send(message)
                 if wait_response:
-                    reply = await asyncio.wait_for(ws.recv(), timeout=3.0)
-                    responses.append(reply)
+                    raw_reply = await asyncio.wait_for(ws.recv(), timeout=3.0)
+                    responses.append(decode_ws_msg(raw_reply))
 
             state.connected = True
             return responses
@@ -90,9 +110,7 @@ def health_check():
         "connected": state.connected,
         "demo_balance": state.demo_balance,
         "real_balance": state.real_balance
-    }
-
-@app.post("/connect")
+    }@app.post("/connect")
 @app.post("/api/connect")
 async def connect(request: Request):
     body = await request.json()
@@ -118,7 +136,9 @@ async def get_balances():
         "connected": state.connected,
         "demo_balance": state.demo_balance,
         "real_balance": state.real_balance
-    }@app.post("/signal")
+    }
+
+@app.post("/signal")
 @app.post("/api/signal")
 async def get_signal(request: Request):
     body = await request.json()
