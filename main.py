@@ -260,3 +260,107 @@ async def place_trade(request: Request):
         await send_po_command("", wait_response=False)
 
     return build_status_response()
+state.connected = False
+    state.last_error = last_err
+    return {"ok": False, "error": last_err}
+
+def build_status_response():
+    return {
+        "service": "OBSIDIAN X Relay",
+        "status": "connected" if state.connected else "online",
+        "connected": state.connected,
+        "demo_balance": state.demo_balance,
+        "real_balance": state.real_balance,
+        "demoBalance": state.demo_balance,
+        "realBalance": state.real_balance,
+        "error": state.last_error
+    }
+
+@app.get("/")
+def root():
+    return build_status_response()
+
+@app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "OPTIONS"])
+async def universal_handler(full_path: str, request: Request):
+    if request.method == "OPTIONS":
+        return JSONResponse(content={"ok": True})
+
+    try:
+        path = full_path.lower()
+        body = {}
+        if request.method in ["POST", "PUT"]:
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+
+        if "signal" in path or "analyze" in path:
+            asset = body.get("asset", "EUR/USD OTC")
+            duration = int(body.get("duration", 1))
+            strategy = body.get("strategy", "NEXUS TREND")
+            po_asset = asset.replace("/", "").replace(" OTC", "_otc").replace(" ", "")
+            if state.token:
+                sub_cmd = f'42["changeSymbol",{{"asset":"{po_asset}","period":{duration * 60}}}]'
+                await send_po_command(sub_cmd)
+            return {
+                "asset": asset,
+                "po_asset": po_asset,
+                "duration": duration,
+                "strategy": strategy,
+                "timestamp": time.strftime("%H:%M:%S"),
+                "signal": None,
+                "reason": "Flux connecté — en attente de 30 bougies fermées"
+            }
+
+        if "trade" in path or "order" in path or "buy" in path or "sell" in path:
+            if not state.token:
+                return JSONResponse(status_code=401, content={"detail": "Session non connectée"})
+            asset = body.get("asset", "EUR/USD OTC")
+            direction = body.get("direction") or body.get("action") or "CALL"
+            amount = float(body.get("amount", 500))
+            duration = int(body.get("duration", 60))
+            account_type = body.get("account_type") or body.get("mode") or "demo"
+
+            po_asset = asset.replace("/", "").replace(" OTC", "_otc").replace(" ", "")
+            action = "call" if direction.upper() in ["BUY", "CALL"] else "put"
+            is_demo = 1 if str(account_type).lower() == "demo" else 0
+            request_id = int(time.time() * 1000)
+
+            order_payload = {
+                "asset": po_asset,
+                "amount": amount,
+                "action": action,
+                "isDemo": is_demo,
+                "requestId": request_id,
+                "optionType": 100,
+                "time": duration
+            }
+            cmd = f'42["openOrder",{json.dumps(order_payload)}]'
+            res = await send_po_command(cmd)
+            if not res["ok"]:
+                return JSONResponse(status_code=502, content={"detail": res["error"]})
+            return {
+                "status": "sent",
+                "request_id": request_id,
+                "asset": po_asset,
+                "direction": action.upper(),
+                "amount": amount,
+                "account_type": account_type
+            }
+
+        token = body.get("ci_session") or body.get("token") or body.get("ssid") or body.get("session")
+        if token and str(token).strip():
+            state.token = str(token).strip()
+            res = await send_po_command("", wait_response=False)
+            if not res["ok"]:
+                return JSONResponse(status_code=502, content={"detail": res["error"]})
+            return build_status_response()
+
+        if state.token and ("balance" in path or "sync" in path or "status" in path):
+            await send_po_command("", wait_response=False)
+
+        return build_status_response()except Exception as e:
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"Erreur interne : {str(e)}", "trace": traceback.format_exc()}
+        )
