@@ -4,7 +4,6 @@ import time
 from typing import Optional
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 import websockets
 
 app = FastAPI(title="OBSIDIAN X — Relay Server")
@@ -45,7 +44,7 @@ async def send_po_command(message: str, wait_response: bool = True):
     try:
         async with websockets.connect(
             PO_WS_URL,
-            extra_headers={"Origin": "https://pocketoption.com"}
+            additional_headers={"Origin": "https://pocketoption.com"}
         ) as ws:
             await ws.recv()
             await ws.send("40")
@@ -55,7 +54,7 @@ async def send_po_command(message: str, wait_response: bool = True):
             await ws.send(auth_msg)
 
             responses = []
-            for _ in range(4):
+            for _ in range(5):
                 try:
                     msg = await asyncio.wait_for(ws.recv(), timeout=2.0)
                     responses.append(msg)
