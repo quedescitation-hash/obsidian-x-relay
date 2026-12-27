@@ -194,4 +194,69 @@ async def place_trade(request: Request):
         "direction": action.upper(),
         "amount": amount,
         "account_type": account_type
-    }
+    }# 1. Demande de signal
+    if "signal" in path or "analyze" in path:
+        asset = body.get("asset", "EUR/USD OTC")
+        duration = int(body.get("duration", 1))
+        strategy = body.get("strategy", "NEXUS TREND")
+        po_asset = asset.replace("/", "").replace(" OTC", "_otc").replace(" ", "")
+        if state.token:
+            sub_cmd = f'42["changeSymbol",{{"asset":"{po_asset}","period":{duration * 60}}}]'
+            await send_po_command(sub_cmd)
+        return {
+            "asset": asset,
+            "po_asset": po_asset,
+            "duration": duration,
+            "strategy": strategy,
+            "timestamp": time.strftime("%H:%M:%S"),
+            "signal": None,
+            "reason": "Flux connecté — en attente de 30 bougies fermées"
+        }
+
+    # 2. Exécution d'un trade
+    if "trade" in path or "order" in path or "buy" in path or "sell" in path:
+        if not state.token:
+            raise HTTPException(status_code=401, detail="Session non connectée")
+        asset = body.get("asset", "EUR/USD OTC")
+        direction = body.get("direction") or body.get("action") or "CALL"
+        amount = float(body.get("amount", 500))
+        duration = int(body.get("duration", 60))
+        account_type = body.get("account_type") or body.get("mode") or "demo"
+
+        po_asset = asset.replace("/", "").replace(" OTC", "_otc").replace(" ", "")
+        action = "call" if direction.upper() in ["BUY", "CALL"] else "put"
+        is_demo = 1 if str(account_type).lower() == "demo" else 0
+        request_id = int(time.time() * 1000)
+
+        order_payload = {
+            "asset": po_asset,
+            "amount": amount,
+            "action": action,
+            "isDemo": is_demo,
+            "requestId": request_id,
+            "optionType": 100,
+            "time": duration
+        }
+        cmd = f'42["openOrder",{json.dumps(order_payload)}]'
+        await send_po_command(cmd)
+        return {
+            "status": "sent",
+            "request_id": request_id,
+            "asset": po_asset,
+            "direction": action.upper(),
+            "amount": amount,
+            "account_type": account_type
+        }
+
+    # 3. Connexion avec jeton (ci_session / SSID)
+    token = body.get("ci_session") or body.get("token") or body.get("ssid") or body.get("session")
+    if token and str(token).strip():
+        state.token = str(token).strip()
+        await send_po_command("", wait_response=False)
+        return build_status_response()
+
+    # 4. Vérification de statut ou lecture des soldes
+    if state.token and ("balance" in path or "sync" in path or "status" in path):
+        await send_po_command("", wait_response=False)
+
+    return build_status_response()
